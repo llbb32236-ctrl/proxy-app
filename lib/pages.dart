@@ -39,10 +39,54 @@ class HomePage extends StatelessWidget {
               ],
             ),
           ),
+        if (store.bridge.isRealCore && !store.canConnect && !connected) ...[
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: Palette.danger.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Palette.danger.withValues(alpha: 0.5)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.cloud_off_outlined, size: 18, color: Palette.danger),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${store.connectBlockReason}。支持 Clash 订阅与通用（base64）订阅链接。',
+                    style: const TextStyle(fontSize: 12, color: Palette.danger),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 28),
         Center(
           child: GestureDetector(
-            onTap: store.connecting ? null : store.toggleConnection,
+            onTap: store.connecting
+                ? null
+                : () {
+                    if (!connected && !store.canConnect) {
+                      showDialog<void>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          backgroundColor: Palette.panelRaised,
+                          title: const Text('还不能连接'),
+                          content: Text(
+                              '${store.connectBlockReason}。在「订阅」页粘贴订阅链接导入后，再回来点开关。'),
+                          actions: [
+                            FilledButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text('知道了')),
+                          ],
+                        ),
+                      );
+                      return;
+                    }
+                    store.toggleConnection();
+                  },
             child: Container(
               width: 168,
               height: 168,
@@ -64,7 +108,11 @@ class HomePage extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    store.connecting ? '处理中…' : (connected ? '已连接' : '未连接'),
+                    store.connecting
+                        ? '处理中…'
+                        : (connected
+                            ? '已连接'
+                            : (store.canConnect ? '未连接' : '未导入订阅')),
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
@@ -308,9 +356,26 @@ class _ProfilesPageState extends State<ProfilesPage> {
     final err = await action();
     if (!mounted) return;
     setState(() => _busy = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(err ?? '完成')),
-    );
+    if (err == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('完成')),
+      );
+    } else {
+      // Failures stay on screen until dismissed (and are in the log page);
+      // a transient SnackBar is too easy to miss.
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: Palette.panelRaised,
+          title: const Text('导入失败'),
+          content: Text(err, style: const TextStyle(height: 1.5)),
+          actions: [
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+          ],
+        ),
+      );
+    }
   }
 
   Future<void> _pasteImport() async {
@@ -320,7 +385,7 @@ class _ProfilesPageState extends State<ProfilesPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: Palette.panelRaised,
-        title: const Text('粘贴 YAML 导入'),
+        title: const Text('粘贴订阅内容导入'),
         content: SizedBox(
           width: double.maxFinite,
           child: Column(
@@ -331,7 +396,7 @@ class _ProfilesPageState extends State<ProfilesPage> {
               TextField(
                 controller: yamlCtrl,
                 maxLines: 8,
-                decoration: const InputDecoration(hintText: 'proxies:\n  - name: ...'),
+                decoration: const InputDecoration(hintText: 'Clash YAML / base64 通用订阅 / 节点链接（ss:// vmess:// …）'),
               ),
             ],
           ),
@@ -343,7 +408,7 @@ class _ProfilesPageState extends State<ProfilesPage> {
       ),
     );
     if (ok == true) {
-      await _run(() => widget.store.importYaml(nameCtrl.text.trim(), yamlCtrl.text));
+      await _run(() => widget.store.importSubscription(nameCtrl.text.trim(), yamlCtrl.text));
     }
   }
 
@@ -382,7 +447,7 @@ class _ProfilesPageState extends State<ProfilesPage> {
                           : () => _run(() async {
                                 final text = await NativeBridge.pickTextFile();
                                 if (text == null) return '未选择文件';
-                                return store.importYaml('本地文件配置', text);
+                                return store.importSubscription('本地文件配置', text);
                               }),
                       icon: const Icon(Icons.folder_open_outlined, size: 17),
                       label: const Text('本地文件'),
@@ -393,7 +458,7 @@ class _ProfilesPageState extends State<ProfilesPage> {
                     child: OutlinedButton.icon(
                       onPressed: _busy ? null : _pasteImport,
                       icon: const Icon(Icons.content_paste, size: 17),
-                      label: const Text('粘贴 YAML'),
+                      label: const Text('粘贴导入'),
                     ),
                   ),
                 ],
@@ -402,6 +467,11 @@ class _ProfilesPageState extends State<ProfilesPage> {
           ),
         ),
         const SectionLabel('Profiles 配置列表'),
+        if (store.profiles.isEmpty)
+          const Panel(
+            child: Text('暂无配置。导入订阅后节点会显示在这里。',
+                style: TextStyle(fontSize: 12, color: Palette.muted)),
+          ),
         for (var i = 0; i < store.profiles.length; i++)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),

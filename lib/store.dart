@@ -6,7 +6,22 @@ import 'package:flutter/foundation.dart';
 
 import 'core_bridge.dart';
 import 'models.dart';
+import 'subscription.dart';
 import 'yaml_parse.dart';
+
+/// Subscription download User-Agent. Many airport panels decide the
+/// subscription format (Clash YAML vs generic base64) by sniffing the UA
+/// for a known Clash client; an unknown UA often gets an HTML page or a
+/// format we cannot use. We therefore identify with a clash-verge style UA
+/// for compatibility (see README).
+const subscriptionUserAgent = 'clash-verge/2.4.0';
+
+/// Name/raw markers of the built-in demo profile shipped in early builds.
+const demoProfileName = '演示配置（假数据）';
+
+bool isDemoProfile(Profile p) =>
+    p.name == demoProfileName ||
+    (p.rawYaml.contains('DEMO ·') && p.rawYaml.contains('.example.com'));
 
 class AppStore extends ChangeNotifier {
   AppStore(this.bridge);
@@ -55,7 +70,22 @@ class AppStore extends ChangeNotifier {
       bridge = ConcordCoreBridge('$storageDirPath/core-home');
     }
     await _loadPersisted();
-    if (profiles.isEmpty) {
+    if (bridge.isRealCore) {
+      // Migration: early builds persisted the demo profile even with a real
+      // core, so users saw fake nodes. Remove it; never re-add in real mode.
+      final before = profiles.length;
+      profiles.removeWhere(isDemoProfile);
+      if (profiles.length != before) {
+        if (activeProfileIndex >= profiles.length) {
+          activeProfileIndex = profiles.isEmpty ? 0 : profiles.length - 1;
+        }
+        await persist();
+        log('info', '已清除旧版本留下的演示配置（假节点）');
+      }
+      if (profiles.isEmpty) {
+        log('warn', '尚未导入订阅，请在「订阅」页导入后才能连接');
+      }
+    } else if (profiles.isEmpty) {
       profiles.add(_demoProfile());
       log('warn', '当前为内置演示配置（假节点），请在「订阅」页导入你的订阅');
     }
@@ -103,7 +133,7 @@ proxy-groups:
 ''';
     final parsed = parseClashYaml(yaml);
     final p = Profile(
-      name: '演示配置（假数据）',
+      name: demoProfileName,
       rawYaml: yaml,
       updatedAt: DateTime.now(),
       nodes: parsed.nodes,
@@ -128,7 +158,12 @@ proxy-groups:
       for (final item in (map['profiles'] as List? ?? [])) {
         final m = (item as Map).cast<String, dynamic>();
         final yaml = m['rawYaml'] as String? ?? '';
-        final parsed = parseClashYaml(yaml);
+        ParsedProfile parsed;
+        try {
+          parsed = parseClashYaml(yaml);
+        } catch (_) {
+          parsed = ParsedProfile([], [], null);
+        }
         final p = Profile(
           name: m['name'] as String? ?? '未命名',
           url: m['url'] as String? ?? '',
@@ -168,8 +203,30 @@ proxy-groups:
     } catch (_) {}
   }
 
+  /// Whether connecting makes sense: a real profile with nodes must be
+  /// active. In real-core mode the demo profile never counts.
+  bool get canConnect {
+    final p = activeProfile;
+    if (p == null || p.nodes.isEmpty) return false;
+    if (bridge.isRealCore && isDemoProfile(p)) return false;
+    return true;
+  }
+
+  String get connectBlockReason {
+    if (activeProfile == null) return '尚未导入订阅，请先到「订阅」页导入';
+    if (bridge.isRealCore && isDemoProfile(activeProfile!)) {
+      return '当前是演示配置（假节点），请先到「订阅」页导入真实订阅';
+    }
+    return '当前配置没有可用节点，请重新导入订阅';
+  }
+
   Future<void> toggleConnection() async {
     if (connecting) return;
+    if (!connected && !canConnect) {
+      log('warn', connectBlockReason);
+      notifyListeners();
+      return;
+    }
     if (connected) {
       connecting = true;
       notifyListeners();
@@ -302,20 +359,30 @@ proxy-groups:
       bridge.applyProfile(activeProfile!.rawYaml, mode: m.clashValue);
     }
   }
+  String _fail(String message) {
+    log('error', message);
+    return message;
+  }
 
-  /// Imports a profile from raw YAML text. Returns an error string or null.
-  Future<String?> importYaml(String name, String yaml, {String url = ''}) async {
-    final parsed = parseClashYaml(yaml);
-    if (parsed.nodes.isEmpty && parsed.groups.isEmpty) {
-      return '没有解析到节点，请确认是 Clash 格式的订阅/YAML';
+  /// Imports a profile from subscription content of any supported format
+  /// (Clash YAML / base64 generic subscription / plain URI list).
+  /// Returns an error string or null. Failures are also written to logs.
+  Future<String?> importSubscription(String name, String content,
+      {String url = '', int? byteCount}) async {
+    ImportedSubscription imported;
+    try {
+      imported = parseSubscription(content);
+    } on SubscriptionException catch (e) {
+      final size = byteCount ?? utf8.encode(content).length;
+      return _fail('订阅解析失败：${e.message}（内容 $size 字节）');
     }
     final p = Profile(
-      name: name,
+      name: name.isEmpty ? '订阅' : name,
       url: url,
-      rawYaml: yaml,
+      rawYaml: imported.rawYaml,
       updatedAt: DateTime.now(),
-      nodes: parsed.nodes,
-      groups: parsed.groups,
+      nodes: imported.nodes,
+      groups: imported.groups,
     );
     for (final g in p.groups) {
       if (g.members.isNotEmpty) g.selected = g.members.first;
@@ -323,54 +390,86 @@ proxy-groups:
     profiles.add(p);
     activeProfileIndex = profiles.length - 1;
     await persist();
-    log('info', '已导入配置「$name」：${p.nodes.length} 个节点、${p.groups.length} 个代理组');
+    log('info',
+        '已导入配置「${p.name}」（${imported.format}）：${p.nodes.length} 个节点、${p.groups.length} 个代理组'
+        '${imported.skippedLines > 0 ? '，跳过 ${imported.skippedLines} 行无法识别的内容' : ''}');
     notifyListeners();
     return null;
+  }
+
+  /// Downloads a subscription body. Throws a readable [StateError] that
+  /// distinguishes download-stage failures (HTTP status / network) from
+  /// parse-stage failures handled by callers. Never includes the body.
+  Future<(String, int)> _downloadSubscription(Uri uri) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.userAgentHeader, subscriptionUserAgent);
+      req.headers.set(HttpHeaders.acceptHeader, '*/*');
+      final resp = await req.close().timeout(const Duration(seconds: 30));
+      final bytes = await resp
+          .fold<List<int>>([], (acc, chunk) => acc..addAll(chunk))
+          .timeout(const Duration(seconds: 60));
+      if (resp.statusCode != 200) {
+        throw StateError(
+            '订阅下载失败：服务器返回 HTTP ${resp.statusCode}（收到 ${bytes.length} 字节）。'
+            '请确认链接未过期、流量未用完');
+      }
+      return (utf8.decode(bytes, allowMalformed: true), bytes.length);
+    } on StateError {
+      rethrow;
+    } catch (e) {
+      throw StateError('订阅下载失败：网络错误（$e）。请检查网络后重试');
+    } finally {
+      client.close();
+    }
   }
 
   Future<String?> importFromUrl(String url) async {
     final uri = Uri.tryParse(url.trim());
     if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
-      return '订阅链接格式不正确';
+      return _fail('订阅链接格式不正确：应以 http:// 或 https:// 开头');
     }
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-      final req = await client.getUrl(uri);
-      req.headers.set(HttpHeaders.userAgentHeader, 'proxy-app/0.1.0 (Clash compatible)');
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      if (resp.statusCode != 200) return '订阅下载失败：HTTP ${resp.statusCode}';
-      final text = await resp.transform(utf8.decoder).join();
-      client.close();
+      final (text, byteCount) = await _downloadSubscription(uri);
       final name = uri.host.isEmpty ? '订阅' : '订阅 · ${uri.host}';
-      return await importYaml(name, text, url: url.trim());
-    } catch (e) {
-      return '订阅下载失败：$e';
+      return await importSubscription(name, text,
+          url: url.trim(), byteCount: byteCount);
+    } on StateError catch (e) {
+      return _fail(e.message);
     }
   }
 
   Future<String?> updateProfile(Profile p) async {
-    if (p.url.isEmpty) return '该配置没有订阅链接，无法在线更新';
-    final uri = Uri.parse(p.url);
+    if (p.url.isEmpty) return _fail('该配置没有订阅链接，无法在线更新');
+    final uri = Uri.tryParse(p.url);
+    if (uri == null) return _fail('该配置的订阅链接已损坏，无法更新');
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-      final req = await client.getUrl(uri);
-      req.headers.set(HttpHeaders.userAgentHeader, 'proxy-app/0.1.0 (Clash compatible)');
-      final resp = await req.close().timeout(const Duration(seconds: 30));
-      if (resp.statusCode != 200) return '更新失败：HTTP ${resp.statusCode}';
-      final text = await resp.transform(utf8.decoder).join();
-      client.close();
-      final parsed = parseClashYaml(text);
-      if (parsed.nodes.isEmpty) return '更新内容没有解析到节点，已保留旧配置';
-      p.rawYaml = text;
-      p.nodes = parsed.nodes;
-      p.groups = parsed.groups;
+      final (text, byteCount) = await _downloadSubscription(uri);
+      ImportedSubscription imported;
+      try {
+        imported = parseSubscription(text);
+      } on SubscriptionException catch (e) {
+        return _fail('订阅更新解析失败：${e.message}（内容 $byteCount 字节），已保留旧配置');
+      }
+      final oldSelections = {for (final g in p.groups) g.name: g.selected};
+      p.rawYaml = imported.rawYaml;
+      p.nodes = imported.nodes;
+      p.groups = imported.groups;
+      for (final g in p.groups) {
+        final prev = oldSelections[g.name];
+        g.selected = (prev != null && g.members.contains(prev))
+            ? prev
+            : (g.members.isEmpty ? null : g.members.first);
+      }
       p.updatedAt = DateTime.now();
       await persist();
-      log('info', '配置「${p.name}」已更新：${p.nodes.length} 个节点');
+      log('info',
+          '配置「${p.name}」已更新（${imported.format}）：${p.nodes.length} 个节点');
       notifyListeners();
       return null;
-    } catch (e) {
-      return '更新失败：$e';
+    } on StateError catch (e) {
+      return _fail(e.message);
     }
   }
 

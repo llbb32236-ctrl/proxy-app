@@ -15,8 +15,14 @@
 
 - 主页：连接开关、当前节点、上下行速率与累计流量、规则/全局/直连模式
 - 节点：按代理组展示、切换、单点/全部延迟测试、搜索
-- 订阅：URL 导入与更新、本地文件导入、粘贴 YAML 导入；Clash YAML 子集解析
-  （proxies / proxy-groups），原始配置文本完整保留给内核
+- 订阅：URL 导入与更新、本地文件导入、粘贴导入；支持 Clash YAML 与
+  通用 base64 订阅（ss/vmess/trojan/vless/hysteria2/tuic 节点链接，
+  自动转换成等价 Clash 配置：单 select 组 + MATCH 规则），也支持直接
+  粘贴节点链接列表。Clash YAML 原始配置文本完整保留给内核；
+  `proxy-providers` 远程节点集暂不支持抓取，会明确报错拒绝导入。
+  下载订阅时使用 clash-verge 风格的 User-Agent：许多机场面板靠 UA
+  识别客户端来决定下发 Clash YAML 还是通用格式，未知 UA 可能拿到
+  网页或不可用格式，这是兼容性需要，并非冒充官方客户端功能
 - 连接与日志：连接列表、运行日志
 - 设置：模式、内核状态、数据目录
 - 安卓原生层：`VpnService` + 前台通知 + 平台通道；真内核模式下注册

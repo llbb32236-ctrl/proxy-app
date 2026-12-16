@@ -1,152 +1,96 @@
+import 'package:yaml/yaml.dart';
+
 import 'models.dart';
 
-/// Minimal Clash-profile YAML subset parser (original implementation).
-///
-/// Covers what the UI needs: top-level `mode`, the `proxies:` list
-/// (name/type/server/port per item, block style and flow style) and the
-/// `proxy-groups:` list (name/type/proxies, block or inline list).
-/// It is intentionally not a full YAML parser; the raw profile text is kept
-/// verbatim and handed to the core unchanged when a real core is present.
+/// Clash-profile YAML parsing for what the UI needs: top-level `mode`, the
+/// `proxies:` list (name/type/server/port per item) and the `proxy-groups:`
+/// list (name/type/proxies). Uses the real `yaml` package so airport
+/// variants (flow style, anchors, quoted scalars, BOM) parse correctly.
+/// The raw profile text is kept verbatim and handed to the core unchanged
+/// when a real core is present.
 class ParsedProfile {
-  ParsedProfile(this.nodes, this.groups, this.mode);
+  ParsedProfile(this.nodes, this.groups, this.mode, {this.hasProxyProviders = false});
   final List<ProxyNode> nodes;
   final List<ProxyGroup> groups;
   final String? mode;
+
+  /// True when the profile defines `proxy-providers:` (nodes live in remote
+  /// provider files, not inline). We do not fetch providers yet.
+  final bool hasProxyProviders;
 }
 
-String _unquote(String v) {
-  v = v.trim();
-  if (v.length >= 2 &&
-      ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
-    return v.substring(1, v.length - 1);
-  }
-  return v;
+/// Strips a leading UTF-8 BOM, which some panels prepend and YAML parsers
+/// (and the core) may reject.
+String stripBom(String text) =>
+    text.startsWith('\uFEFF') ? text.substring(1) : text;
+
+String _str(Object? v) => v == null ? '' : v.toString();
+
+int _int(Object? v) {
+  if (v is num) return v.toInt();
+  return int.tryParse(_str(v).trim()) ?? 0;
 }
 
-Map<String, String> _flowMap(String s) {
-  final out = <String, String>{};
-  final inner = s.trim().replaceFirst(RegExp(r'^\{'), '').replaceFirst(RegExp(r'\}$'), '');
-  for (final part in inner.split(RegExp(r',\s*(?=[A-Za-z0-9_-]+\s*:)'))) {
-    final i = part.indexOf(':');
-    if (i > 0) out[part.substring(0, i).trim()] = _unquote(part.substring(i + 1));
-  }
-  return out;
-}
-
-List<String> _flowList(String s) {
-  final inner = s.trim().replaceFirst(RegExp(r'^\['), '').replaceFirst(RegExp(r'\]$'), '');
-  if (inner.trim().isEmpty) return [];
-  return inner.split(',').map(_unquote).where((e) => e.isNotEmpty).toList();
-}
-
+/// Parses Clash YAML. Throws [FormatException] with a readable message when
+/// the text is not valid YAML or not a mapping at the top level.
 ParsedProfile parseClashYaml(String text) {
+  Object? doc;
+  try {
+    doc = loadYaml(stripBom(text));
+  } on YamlException catch (e) {
+    throw FormatException('YAML 格式错误：${e.message}');
+  }
+  if (doc == null) return ParsedProfile([], [], null);
+  if (doc is! Map) {
+    throw const FormatException('YAML 顶层不是配置映射（缺少 proxies 等字段）');
+  }
+  final root = doc;
+
   final nodes = <ProxyNode>[];
-  final groups = <ProxyGroup>[];
-  String? mode;
-
-  String section = '';
-  Map<String, String>? curNode;
-  Map<String, String>? curGroup;
-  List<String>? curMembers;
-  var inMembers = false;
-
-  void flushNode() {
-    if (curNode != null && (curNode!['name'] ?? '').isNotEmpty) {
+  final proxies = root['proxies'];
+  if (proxies is List) {
+    for (final item in proxies) {
+      if (item is! Map) continue;
+      final name = _str(item['name']).trim();
+      if (name.isEmpty) continue;
       nodes.add(ProxyNode(
-        name: curNode!['name']!,
-        type: curNode!['type'] ?? '',
-        server: curNode!['server'] ?? '',
-        port: int.tryParse(curNode!['port'] ?? '') ?? 0,
+        name: name,
+        type: _str(item['type']),
+        server: _str(item['server']),
+        port: _int(item['port']),
       ));
     }
-    curNode = null;
   }
 
-  void flushGroup() {
-    if (curGroup != null && (curGroup!['name'] ?? '').isNotEmpty) {
+  final groups = <ProxyGroup>[];
+  final rawGroups = root['proxy-groups'];
+  if (rawGroups is List) {
+    for (final item in rawGroups) {
+      if (item is! Map) continue;
+      final name = _str(item['name']).trim();
+      if (name.isEmpty) continue;
+      final members = <String>[];
+      final rawMembers = item['proxies'];
+      if (rawMembers is List) {
+        for (final m in rawMembers) {
+          final s = _str(m).trim();
+          if (s.isNotEmpty) members.add(s);
+        }
+      }
       groups.add(ProxyGroup(
-        name: curGroup!['name']!,
-        type: curGroup!['type'] ?? 'select',
-        members: curMembers ?? [],
+        name: name,
+        type: _str(item['type']).isEmpty ? 'select' : _str(item['type']),
+        members: members,
       ));
     }
-    curGroup = null;
-    curMembers = null;
-    inMembers = false;
   }
 
-  for (final rawLine in text.split('\n')) {
-    final line = rawLine.replaceAll('\t', '  ');
-    final trimmed = line.trim();
-    if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
-    final indent = line.length - line.trimLeft().length;
-
-    if (indent == 0 && !trimmed.startsWith('-')) {
-      flushNode();
-      flushGroup();
-      final i = trimmed.indexOf(':');
-      if (i > 0) {
-        final key = trimmed.substring(0, i).trim();
-        final value = trimmed.substring(i + 1).trim();
-        section = key;
-        if (key == 'mode') mode = _unquote(value);
-      }
-      continue;
-    }
-
-    if (section == 'proxies') {
-      if (trimmed.startsWith('-')) {
-        flushNode();
-        curNode = {};
-        final rest = trimmed.substring(1).trim();
-        if (rest.startsWith('{')) {
-          curNode = _flowMap(rest);
-          flushNode();
-        } else if (rest.contains(':')) {
-          final i = rest.indexOf(':');
-          curNode![rest.substring(0, i).trim()] = _unquote(rest.substring(i + 1));
-        }
-      } else if (curNode != null && trimmed.contains(':')) {
-        final i = trimmed.indexOf(':');
-        final key = trimmed.substring(0, i).trim();
-        if (const {'name', 'type', 'server', 'port'}.contains(key)) {
-          curNode![key] = _unquote(trimmed.substring(i + 1));
-        }
-      }
-    } else if (section == 'proxy-groups') {
-      if (trimmed.startsWith('-') && indent <= 2) {
-        flushGroup();
-        curGroup = {};
-        curMembers = [];
-        final rest = trimmed.substring(1).trim();
-        if (rest.contains(':')) {
-          final i = rest.indexOf(':');
-          curGroup![rest.substring(0, i).trim()] = _unquote(rest.substring(i + 1));
-        }
-        inMembers = false;
-      } else if (curGroup != null) {
-        if (trimmed.startsWith('-')) {
-          if (inMembers) curMembers!.add(_unquote(trimmed.substring(1)));
-        } else if (trimmed.contains(':')) {
-          final i = trimmed.indexOf(':');
-          final key = trimmed.substring(0, i).trim();
-          final value = trimmed.substring(i + 1).trim();
-          if (key == 'proxies') {
-            if (value.startsWith('[')) {
-              curMembers = _flowList(value);
-              inMembers = false;
-            } else {
-              inMembers = true;
-            }
-          } else {
-            inMembers = false;
-            if (const {'name', 'type'}.contains(key)) curGroup![key] = _unquote(value);
-          }
-        }
-      }
-    }
-  }
-  flushNode();
-  flushGroup();
-  return ParsedProfile(nodes, groups, mode);
+  final modeRaw = _str(root['mode']).trim();
+  final providers = root['proxy-providers'];
+  return ParsedProfile(
+    nodes,
+    groups,
+    modeRaw.isEmpty ? null : modeRaw,
+    hasProxyProviders: providers is Map && providers.isNotEmpty,
+  );
 }
