@@ -1,17 +1,12 @@
-# One-stop pipeline: build the Concord core (libconcord.so, arm64) from
-# source, bundle it into the Flutter app, and produce an installable APK.
+# MINIMAL STUB — the only workflow file that ever needs manual sync.
 #
-# Triggers: push to main, v* tags (also publishes a GitHub Release), and
-# manual dispatch. The core recipe mirrors concord's own CI
-# (.github/workflows/ci.yaml android job + .github/actions/*): NDK
-# 28.2.13676358, API 24, Go from crates/tsnet/go/go.mod, pinned CA bundle,
-# fat-LTO release build. GitHub runners have enough RAM for the official
-# profile, so nothing is downgraded here.
-#
-# The APK is debug-signed (self-test only). GPL-3.0: the artifact and
-# release carry the GPL text and the exact concord commit; distributing
-# the APK requires providing the corresponding source (this repo plus
-# concord at the recorded commit).
+# Copy this file once to .github/workflows/build.yml (the connector
+# that pushes this repo has no `workflows` permission). All build
+# logic lives in ci/build.sh, which can be pushed programmatically,
+# so pipeline changes never require touching this stub again. This
+# file only does what must be done by actions: checkout, setup
+# Go/Java/Flutter, caches, the NDK composite action, artifact upload
+# and the tag release.
 name: build-android
 
 on:
@@ -33,179 +28,55 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 env:
-  # Pinned concord commit; bump deliberately and re-verify the C ABI /
-  # RPC surface in lib/core_bridge.dart + android JNI shim when doing so.
-  CONCORD_SHA: 0b9ec3d6200428f03647bda4de7a534878021aa7
   FLUTTER_VERSION: 3.50.3
-  NDK_VERSION: 28.2.13676358
+  CONCORD_REF: ${{ inputs.concord_ref }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - name: Checkout proxy-app
-        uses: actions/checkout@v4
-
-      - name: Checkout concord (pinned)
-        uses: actions/checkout@v4
-        with:
-          repository: concord-net/concord
-          ref: ${{ inputs.concord_ref || env.CONCORD_SHA }}
-          path: concord-src
-
-      - name: Record concord commit
-        working-directory: concord-src
-        run: git rev-parse HEAD | tee ../concord-commit.txt
-
-      # concord's tsnet build script requires GOVERSION to equal the
-      # toolchain line in crates/tsnet/go/go.mod exactly (go1.27.3 at the
-      # pinned commit) and CONCORD_TSNET_REQUIRED=1 turns a mismatch into
-      # a hard failure. setup-go@v5 reading go-version-file picks the
-      # `go 1.24` directive instead, so pin the toolchain version here.
-      - name: Set up Go (tsnet toolchain, exact version)
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v4
+      - name: Clone concord (pinned, see ci/build.sh)
+        run: bash ci/build.sh prepare
+      # Exact tsnet toolchain version; see ci/build.sh for why.
+      - uses: actions/setup-go@v5
         with:
           go-version: "1.27.3"
           cache-dependency-path: concord-src/crates/tsnet/go/go.sum
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: concord-src
           key: aarch64-linux-android
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install Rust toolchain (pinned by concord rust-toolchain.toml)
-        working-directory: concord-src
-        run: |
-          rustup show
-          rustup target add aarch64-linux-android
-
       - name: Set up the NDK (concord's own composite action)
         uses: ./concord-src/.github/actions/android-ndk
         with:
           target: aarch64-linux-android
           clang: aarch64-linux-android
           abi: arm64-v8a
-
-      # Mirrors concord .github/actions/ca-bundle (pinned bundle + hash),
-      # with paths adjusted to the concord-src checkout.
-      - name: Install CA certificates (pinned bundle)
-        env:
-          CA_BUNDLE: cacert-2026-09-25.pem
-          CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
-        run: |
-          bundle=$RUNNER_TEMP/$CA_BUNDLE
-          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
-          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
-          cp "$bundle" concord-src/assets/ca-certificates.crt
-
-      - name: Build release libconcord.so (official fat-LTO profile)
-        working-directory: concord-src
-        env:
-          CONCORD_TSNET_REQUIRED: 1
-          GOTOOLCHAIN: local
-          CFLAGS: -DNDEBUG
-          CXXFLAGS: -DNDEBUG
-        run: |
-          go version
-          rustc --version
-          set -o pipefail
-          cargo build --release --locked --target aarch64-linux-android -p concord-android 2>&1 | tee "$RUNNER_TEMP/core-build.log" || {
-            echo "::error::core build failed; last error lines:"
-            grep -E "^(error|warning: .*not built|the Tailscale|.*panicked)" "$RUNNER_TEMP/core-build.log" | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
-            tail -30 "$RUNNER_TEMP/core-build.log"
-            exit 1
-          }
-
-      - name: Place core into the app and verify it
-        run: |
-          so=concord-src/target/aarch64-linux-android/release/libconcord.so
-          ls -lh "$so"
-          file "$so"
-          for sym in concord_start concord_set_platform_host concord_adopt_fd \
-                     concord_init_dart_api concord_open concord_send concord_close; do
-            nm -D --defined-only "$so" | grep -q " T $sym\$" || { echo "missing symbol: $sym"; exit 1; }
-          done
-          mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp "$so" android/app/src/main/jniLibs/arm64-v8a/libconcord.so
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Set up Flutter ${{ env.FLUTTER_VERSION }}
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-
-      # The initial repository push went through a text-only snapshot, so
-      # binary assets (gradle-wrapper.jar, launcher icons) are not in git.
-      # Regenerate them from a throwaway Flutter template when missing;
-      # once they are committed normally this step becomes a no-op.
-      - name: Bootstrap binary assets missing from the snapshot push
-        run: |
-          chmod +x android/gradlew || true
-          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ] || \
-             [ ! -f android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png ]; then
-            tmp=$(mktemp -d)
-            flutter create --platforms=android --project-name bootstrap_tmp "$tmp/app" > /dev/null
-            mkdir -p android/gradle/wrapper
-            cp -n "$tmp/app/android/gradle/wrapper/gradle-wrapper.jar" \
-                  android/gradle/wrapper/gradle-wrapper.jar || true
-            for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
-              mkdir -p "android/app/src/main/res/mipmap-$d"
-              cp -n "$tmp/app/android/app/src/main/res/mipmap-$d/ic_launcher.png" \
-                    "android/app/src/main/res/mipmap-$d/ic_launcher.png" || true
-            done
-            rm -rf "$tmp"
-          fi
-          ls -lh android/gradle/wrapper/gradle-wrapper.jar \
-                 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-
-      - name: Cache Gradle
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-
-
-      - name: Analyze and test
-        run: |
-          flutter pub get
-          flutter analyze --no-fatal-infos
-          flutter test test/yaml_parse_test.dart
-
-      - name: Build APK (arm64, debug-signed)
-        run: flutter build apk --debug --target-platform android-arm64
-
-      - name: Collect artifact
-        run: |
-          mkdir -p out
-          version=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d+ -f1)
-          cp build/app/outputs/flutter-apk/app-debug.apk \
-             "out/proxy-app-${version}-arm64-debug.apk"
-          cp concord-commit.txt out/
-          cp LICENSE out/LICENSE-GPL-3.0.txt
-          cp concord-src/LICENSE out/CONCORD-LICENSE-GPL-3.0.txt
-          (cd out && sha256sum *.apk | tee SHA256SUMS)
-          ls -lh out/
-          # Fail loudly if the core or shim did not make it into the APK.
-          unzip -l out/*.apk | grep -E "lib/arm64-v8a/lib(concord|concord_jni)\.so"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - name: Build core + APK (all logic in ci/build.sh)
+        run: bash ci/build.sh build
+      - uses: actions/upload-artifact@v4
         with:
           name: proxy-app-arm64
           path: out/
-
       - name: Publish GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

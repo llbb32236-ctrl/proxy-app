@@ -26,7 +26,13 @@
 
 ## GitHub Actions 编译（真内核 + APK 一条龙）
 
-流水线：[`.github/workflows/build.yml`](.github/workflows/build.yml)
+流水线：[`.github/workflows/build.yml`](.github/workflows/build.yml) 是极简
+stub（只做 checkout、装 Go/Java/Flutter、缓存、上传产物等 action 步骤），
+全部构建逻辑在 [`ci/build.sh`](ci/build.sh)。stub 的源文件是
+[`ci/build.yml`](ci/build.yml)：因为推送本仓库的连接器没有 workflows
+权限，stub 需**手动同步一次**（把 `ci/build.yml` 内容复制到
+`.github/workflows/build.yml` 并提交），之后所有流水线改动只改
+`ci/build.sh` 即可自动生效，永不再手动同步。
 
 触发方式：
 
@@ -35,8 +41,9 @@
 - GitHub 仓库页 Actions → `build-android` → Run workflow（可填 concord ref，
   留空用固定 commit）
 
-流水线在 `ubuntu-latest` 上依次：checkout 本仓库 → checkout Concord
-（固定 commit，见 workflow 里 `CONCORD_SHA`）→ 按 Concord 官方 CI 配方编
+流水线在 `ubuntu-latest` 上依次：checkout 本仓库 → `ci/build.sh prepare`
+克隆 Concord（固定 commit，见 `ci/build.sh` 里 `CONCORD_SHA`）→
+按 Concord 官方 CI 配方编
 `libconcord.so`（NDK 28.2.13676358、API 24、Go 版本取自其
 `crates/tsnet/go/go.mod`、固定哈希的 CA 证书包、fat LTO release，
 不降档）→ 校验 .so 架构与关键导出符号 → 放进
