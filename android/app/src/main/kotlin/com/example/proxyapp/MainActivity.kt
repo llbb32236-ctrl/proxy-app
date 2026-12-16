@@ -49,6 +49,7 @@ class MainActivity : FlutterActivity() {
             "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
             "tunFd" to VpnState.tunFd,
             "tunHandle" to VpnState.tunHandle,
+            "vpnRunning" to VpnState.running,
         )
     }
 

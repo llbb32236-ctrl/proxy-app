@@ -27,6 +27,9 @@ class _ProxyAppState extends State<ProxyApp> {
     super.initState();
     _store.init().then((_) {
       if (mounted) setState(() => _ready = true);
+    }).catchError((Object e) {
+      _store.log('error', '初始化失败：$e');
+      if (mounted) setState(() => _ready = true);
     });
   }
 
@@ -39,7 +42,7 @@ class _ProxyAppState extends State<ProxyApp> {
   @override
   Widget build(BuildContext context) {
     final pages = [
-      HomePage(store: _store),
+      HomePage(store: _store, onGoNodes: () => setState(() => _index = 1)),
       NodesPage(store: _store),
       ProfilesPage(store: _store),
       ActivityPage(store: _store),

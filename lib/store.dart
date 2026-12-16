@@ -42,7 +42,13 @@ class AppStore extends ChangeNotifier {
   final List<ConnItem> connections = [];
 
   StreamSubscription<TrafficSample>? _trafficSub;
+  StreamSubscription<List<ConnItem>>? _connSub;
+  StreamSubscription<LogItem>? _coreLogSub;
   Timer? _connTimer;
+
+  /// Node names with a delay test in flight (UI shows 测试中…).
+  final Set<String> testingNodes = {};
+  bool testingAll = false;
 
   Profile? get activeProfile =>
       profiles.isEmpty ? null : profiles[activeProfileIndex.clamp(0, profiles.length - 1)];
@@ -92,8 +98,21 @@ class AppStore extends ChangeNotifier {
     if (!bridge.isRealCore) {
       log('warn', '未检测到 libconcord.so，运行在演示模式：不转发任何流量');
     }
+    bridge.onLog = log;
     _trafficSub = bridge.traffic.listen((t) {
       traffic = t;
+      notifyListeners();
+    });
+    _connSub = bridge.connections.listen((items) {
+      if (!bridge.isRealCore) return;
+      connections
+        ..clear()
+        ..addAll(items);
+      notifyListeners();
+    });
+    _coreLogSub = bridge.coreLogs.listen((item) {
+      logs.insert(0, item);
+      if (logs.length > 300) logs.removeLast();
       notifyListeners();
     });
     notifyListeners();
@@ -220,65 +239,99 @@ proxy-groups:
     return '当前配置没有可用节点，请重新导入订阅';
   }
 
-  Future<void> toggleConnection() async {
-    if (connecting) return;
+  Map<String, String> get _selectionMap {
+    final p = activeProfile;
+    if (p == null) return const {};
+    return {
+      for (final g in p.groups)
+        if (g.selected != null && g.selected!.isNotEmpty) g.name: g.selected!,
+    };
+  }
+
+  /// Opens the core RPC session (and loads the active profile into the
+  /// core) without connecting the VPN, so delay tests and node selection
+  /// work before the user taps connect. Previously those buttons called
+  /// RPC on a session that only existed while connected and failed
+  /// silently. Throws a readable error on failure.
+  Future<void> ensureCoreSession({bool applyConfig = true}) async {
+    if (!bridge.isRealCore) {
+      if (!bridge.sessionReady) await bridge.start();
+      return;
+    }
+    if (!bridge.sessionReady) {
+      log('info', '正在启动内核…');
+      if (!await NativeBridge.startCore()) {
+        throw StateError('Concord 内核启动失败（libconcord.so/shim 不可用）');
+      }
+      await bridge.start();
+      log('info', '内核会话已打开');
+    }
+    final p = activeProfile;
+    if (applyConfig && p != null && !connected) {
+      await bridge.applyProfile(p.rawYaml,
+          mode: mode.clashValue,
+          selection: _selectionMap,
+          startEngine: false);
+    }
+  }
+
+  Future<void> refreshCoreStatus() async {
+    final status = await NativeBridge.coreStatus();
+    coreLibPresent = status['libPresent'] == true;
+    log('info',
+        '内核状态：${bridge.coreLabel}；libconcord.so ${coreLibPresent ? '已集成' : '未集成'}；会话${bridge.sessionReady ? '已打开' : '未打开'}；VPN ${status['vpnRunning'] == true ? '运行中' : '未运行'}');
+    notifyListeners();
+  }
+
+  /// Returns null on success or a user-readable error (also logged).
+  Future<String?> toggleConnection() async {
+    if (connecting) return null;
     if (!connected && !canConnect) {
       log('warn', connectBlockReason);
       notifyListeners();
-      return;
+      return connectBlockReason;
     }
-    if (connected) {
-      connecting = true;
-      notifyListeners();
-      try {
-        await bridge.stop();
-        await NativeBridge.stopVpn();
-      } catch (e) {
-        log('error', '断开时出错：$e');
-      }
-      connected = false;
-      connectedSince = null;
-      connections.clear();
-      _connTimer?.cancel();
-      traffic = TrafficSample(0, 0, traffic.totalUp, traffic.totalDown);
-      log('info', '已断开');
-      connecting = false;
-      notifyListeners();
-      return;
-    }
-
     connecting = true;
     notifyListeners();
     try {
+      if (connected) {
+        await bridge.stop();
+        await NativeBridge.stopVpn();
+        connected = false;
+        connectedSince = null;
+        connections.clear();
+        _connTimer?.cancel();
+        traffic = TrafficSample(0, 0, traffic.totalUp, traffic.totalDown);
+        log('info', '已断开');
+        return null;
+      }
       if (bridge.isRealCore) {
         // Real-core order: start core (JNI) -> RPC session -> apply config
-        // -> establish VPN (service registers platform host, core adopts
-        // the TUN fd) -> tun.start naming the adopted handle.
-        if (!await NativeBridge.startCore()) {
-          throw StateError('Concord 内核启动失败（libconcord.so/shim 不可用）');
-        }
-        await bridge.start();
-        final p = activeProfile;
-        if (p != null) {
-          await bridge.applyProfile(p.rawYaml, mode: mode.clashValue);
-        }
+        // + engine.start -> establish VPN (service registers platform
+        // host, core adopts the TUN fd) -> tun.start naming the handle.
+        // Every step logs so a failure is visible in the log page and in
+        // the dialog the home page shows with the returned error.
+        await ensureCoreSession(applyConfig: false);
+        final p = activeProfile!;
+        log('info', '正在把配置「${p.name}」下发内核（${mode.label}模式）…');
+        await bridge.applyProfile(p.rawYaml,
+            mode: mode.clashValue, selection: _selectionMap);
+        log('info', '配置已生效，正在请求 VPN 授权…');
         final ok = await NativeBridge.startVpn(mock: false);
         if (!ok) {
-          throw StateError('VPN 授权未通过或 TUN 交接失败');
+          throw StateError('VPN 授权未通过或 TUN 交接失败（请在系统弹窗中允许 VPN）');
         }
         final status = await NativeBridge.coreStatus();
         final handle = (status['tunHandle'] as num?)?.toInt() ?? 0;
         if (handle == 0) {
-          throw StateError('内核未取得 TUN fd（tunHandle=0）');
+          throw StateError('内核未取得 TUN fd（tunHandle=0），TUN 交接失败');
         }
+        log('info', 'VPN 已建立，正在启动 TUN 转发…');
         await (bridge as ConcordCoreBridge).startTunWithAdoptedHandle(handle);
       } else {
         final ok = await NativeBridge.startVpn(mock: true);
         if (!ok) {
-          log('warn', 'VPN 授权未通过或服务启动失败');
-          connecting = false;
-          notifyListeners();
-          return;
+          throw StateError('VPN 授权未通过或服务启动失败');
         }
         await bridge.start();
         final p = activeProfile;
@@ -288,14 +341,27 @@ proxy-groups:
       }
       connected = true;
       connectedSince = DateTime.now();
-      log('info', bridge.isRealCore ? '已连接（Concord 内核）' : '已连接（演示模式，不转发流量）');
+      log('info',
+          bridge.isRealCore ? '已连接（Concord 内核，${mode.label}模式）' : '已连接（演示模式，不转发流量）');
       _startMockConnections();
+      return null;
     } catch (e) {
-      log('error', '连接失败：$e');
-      await NativeBridge.stopVpn();
+      final message = e is StateError ? e.message : '$e';
+      log('error', '连接/断开失败：$message');
+      // Roll back partial state so the next tap starts clean.
+      try {
+        await bridge.stop();
+      } catch (_) {}
+      try {
+        await NativeBridge.stopVpn();
+      } catch (_) {}
+      connected = false;
+      connectedSince = null;
+      return message;
+    } finally {
+      connecting = false;
+      notifyListeners();
     }
-    connecting = false;
-    notifyListeners();
   }
 
   void _startMockConnections() {
@@ -320,45 +386,131 @@ proxy-groups:
     });
   }
 
-  Future<void> selectNode(ProxyGroup group, String nodeName) async {
+  /// Returns null on success or a user-readable error (also logged).
+  Future<String?> selectNode(ProxyGroup group, String nodeName) async {
     group.selected = nodeName;
     notifyListeners();
     await persist();
     try {
+      await ensureCoreSession();
       await bridge.selectProxy(group.name, nodeName);
-      log('info', '${group.name} → $nodeName');
+      log('info', '已切换：${group.name} → $nodeName');
+      return null;
     } catch (e) {
-      log('error', '切换节点失败：$e');
+      final message = e is StateError ? e.message : '$e';
+      log('error', '切换节点失败（${group.name} → $nodeName）：$message');
+      return message;
     }
   }
 
-  Future<void> testDelay(ProxyNode node) async {
+  /// Returns null on success or a user-readable error (also logged).
+  /// Result lands in [ProxyNode.delayMs]: ms, -1 timeout, -2 failure.
+  Future<String?> testDelay(ProxyNode node) async {
+    if (testingNodes.contains(node.name)) return null;
+    testingNodes.add(node.name);
     node.delayMs = null;
     notifyListeners();
     try {
-      node.delayMs = await bridge.delayTest(node.name);
-    } catch (_) {
-      node.delayMs = -1;
+      await ensureCoreSession();
+      node.delayMs = await bridge.delayTest(node.name) ?? -2;
+      if (node.delayMs! < 0) {
+        log('warn',
+            '节点「${node.name}」测速${node.delayMs == -1 ? '超时' : '失败'}');
+      }
+      return null;
+    } catch (e) {
+      node.delayMs = -2;
+      final message = e is StateError ? e.message : '$e';
+      log('error', '节点「${node.name}」测速失败：$message');
+      return message;
+    } finally {
+      testingNodes.remove(node.name);
+      notifyListeners();
     }
-    notifyListeners();
   }
 
-  Future<void> testAllDelays() async {
+  /// Tests every node with bounded concurrency; returns a summary line.
+  Future<String> testAllDelays() async {
     final p = activeProfile;
-    if (p == null) return;
-    await Future.wait(p.nodes.map(testDelay));
-    log('info', bridge.isRealCore ? '延迟测试完成' : '延迟测试完成（演示数据）');
+    if (p == null || p.nodes.isEmpty) return '暂无节点可测速，请先导入订阅';
+    if (testingAll) return '正在测速中…';
+    testingAll = true;
+    notifyListeners();
+    log('info', '开始测速：${p.nodes.length} 个节点…');
+    var ok = 0;
+    var failed = 0;
+    String? firstError;
+    final queue = List<ProxyNode>.of(p.nodes);
+    Future<void> worker() async {
+      while (queue.isNotEmpty) {
+        final node = queue.removeAt(0);
+        final err = await testDelay(node);
+        if (err != null) firstError ??= err;
+        if ((node.delayMs ?? -2) >= 0) {
+          ok++;
+        } else {
+          failed++;
+        }
+      }
+    }
+
+    try {
+      await Future.wait(List.generate(8, (_) => worker()));
+    } finally {
+      testingAll = false;
+      notifyListeners();
+    }
+    final summary =
+        '测速完成：$ok 个可用，$failed 个超时/失败${bridge.isRealCore ? '' : '（演示数据）'}'
+        '${firstError != null ? '。首个错误：$firstError' : ''}';
+    log(failed == p.nodes.length ? 'error' : 'info', summary);
+    return summary;
   }
 
-  void setMode(ProxyMode m) {
+  /// Returns null on success or a user-readable error (also logged).
+  /// While connected the core is patched live via `config.patch`;
+  /// while disconnected the mode is persisted and applied on connect.
+  Future<String?> setMode(ProxyMode m) async {
+    if (mode == m) return null;
     mode = m;
     notifyListeners();
-    persist();
-    log('info', '模式切换为${m.label}');
-    if (connected && activeProfile != null) {
-      bridge.applyProfile(activeProfile!.rawYaml, mode: m.clashValue);
+    await persist();
+    log('info', '模式切换为${m.label}${connected ? '' : '（连接后生效）'}');
+    if (!connected) return null;
+    try {
+      await bridge.setMode(m.clashValue);
+      log('info', '内核已切换为${m.label}模式');
+      return null;
+    } catch (e) {
+      final message = e is StateError ? e.message : '$e';
+      log('error', '模式下发内核失败：$message');
+      return message;
     }
   }
+
+  Future<void> setActiveProfile(int index) async {
+    if (index < 0 || index >= profiles.length) return;
+    activeProfileIndex = index;
+    await persist();
+    log('info', '当前配置：${profiles[index].name}');
+    notifyListeners();
+    if (connected) {
+      final p = activeProfile!;
+      try {
+        await bridge.applyProfile(p.rawYaml,
+            mode: mode.clashValue, selection: _selectionMap);
+        log('info', '新配置已下发内核');
+      } catch (e) {
+        log('error', '新配置下发内核失败：$e');
+      }
+    }
+  }
+
+  void clearLogs() {
+    logs.clear();
+    notifyListeners();
+  }
+
   String _fail(String message) {
     log('error', message);
     return message;
@@ -464,6 +616,15 @@ proxy-groups:
       }
       p.updatedAt = DateTime.now();
       await persist();
+      if (connected && identical(p, activeProfile)) {
+        try {
+          await bridge.applyProfile(p.rawYaml,
+              mode: mode.clashValue, selection: _selectionMap);
+          log('info', '更新后的配置已下发内核');
+        } catch (e) {
+          log('error', '更新后的配置下发内核失败：$e');
+        }
+      }
       log('info',
           '配置「${p.name}」已更新（${imported.format}）：${p.nodes.length} 个节点');
       notifyListeners();
@@ -474,7 +635,11 @@ proxy-groups:
   }
 
   Future<void> removeProfile(Profile p) async {
+    if (connected && identical(p, activeProfile)) {
+      await toggleConnection();
+    }
     profiles.remove(p);
+    log('info', '已删除配置「${p.name}」');
     if (activeProfileIndex >= profiles.length) {
       activeProfileIndex = profiles.isEmpty ? 0 : profiles.length - 1;
     }
@@ -485,6 +650,8 @@ proxy-groups:
   @override
   void dispose() {
     _trafficSub?.cancel();
+    _connSub?.cancel();
+    _coreLogSub?.cancel();
     _connTimer?.cancel();
     super.dispose();
   }

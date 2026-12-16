@@ -69,12 +69,14 @@ class Profile {
 }
 
 class ConnItem {
-  ConnItem(this.host, this.rule, this.chain, this.up, this.down, this.startedAt);
+  ConnItem(this.host, this.rule, this.chain, this.up, this.down, this.startedAt,
+      {this.id = 0});
+  final int id;
   final String host;
   final String rule;
   final String chain;
-  final int up;
-  final int down;
+  int up;
+  int down;
   final DateTime startedAt;
 }
 

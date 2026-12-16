@@ -1,15 +1,42 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'core_bridge.dart';
 import 'models.dart';
 import 'store.dart';
 import 'theme.dart';
 
+
+/// Visible feedback for every button: failures get a dialog that stays
+/// until dismissed (and are in the log page), successes a SnackBar.
+Future<void> showErrorDialog(BuildContext context, String title, String message) {
+  return showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: Palette.panelRaised,
+      title: Text(title),
+      content: Text('$message\n\n详情见「连接」页的日志。',
+          style: const TextStyle(height: 1.5)),
+      actions: [
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+      ],
+    ),
+  );
+}
+
+void showSnack(BuildContext context, String message) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(content: Text(message)));
+}
+
 // ---------------------------------------------------------------- home page
 
 class HomePage extends StatelessWidget {
-  const HomePage({super.key, required this.store});
+  const HomePage({super.key, required this.store, this.onGoNodes});
   final AppStore store;
+  final VoidCallback? onGoNodes;
 
   @override
   Widget build(BuildContext context) {
@@ -67,25 +94,21 @@ class HomePage extends StatelessWidget {
           child: GestureDetector(
             onTap: store.connecting
                 ? null
-                : () {
+                : () async {
                     if (!connected && !store.canConnect) {
-                      showDialog<void>(
-                        context: context,
-                        builder: (ctx) => AlertDialog(
-                          backgroundColor: Palette.panelRaised,
-                          title: const Text('还不能连接'),
-                          content: Text(
-                              '${store.connectBlockReason}。在「订阅」页粘贴订阅链接导入后，再回来点开关。'),
-                          actions: [
-                            FilledButton(
-                                onPressed: () => Navigator.pop(ctx),
-                                child: const Text('知道了')),
-                          ],
-                        ),
-                      );
+                      await showErrorDialog(context, '还不能连接',
+                          '${store.connectBlockReason}。在「订阅」页粘贴订阅链接导入后，再回来点开关。');
                       return;
                     }
-                    store.toggleConnection();
+                    final err = await store.toggleConnection();
+                    if (!context.mounted) return;
+                    if (err != null) {
+                      await showErrorDialog(
+                          context, connected ? '断开失败' : '连接失败', err);
+                    } else {
+                      showSnack(context,
+                          store.connected ? '已连接' : '已断开');
+                    }
                   },
             child: Container(
               width: 168,
@@ -126,9 +149,25 @@ class HomePage extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         Center(
-          child: Text(
-            store.currentNodeName,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          child: InkWell(
+            onTap: onGoNodes,
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    store.currentNodeName,
+                    style: const TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.chevron_right,
+                      size: 18, color: Palette.muted),
+                ],
+              ),
+            ),
           ),
         ),
         Center(
@@ -194,8 +233,18 @@ class _ModeSelector extends StatelessWidget {
         children: ProxyMode.values.map((m) {
           final selected = store.mode == m;
           return Expanded(
-            child: GestureDetector(
-              onTap: () => store.setMode(m),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(9),
+              onTap: () async {
+                final err = await store.setMode(m);
+                if (!context.mounted) return;
+                if (err != null) {
+                  await showErrorDialog(context, '模式切换失败', err);
+                } else {
+                  showSnack(context,
+                      '已切换为${m.label}模式${store.connected ? '' : '（连接后生效）'}');
+                }
+              },
               child: Container(
                 padding: const EdgeInsets.symmetric(vertical: 10),
                 decoration: BoxDecoration(
@@ -267,9 +316,14 @@ class _NodesPageState extends State<NodesPage> {
             ),
             const SizedBox(width: 10),
             OutlinedButton.icon(
-              onPressed: store.testAllDelays,
+              onPressed: store.testingAll
+                  ? null
+                  : () async {
+                      final summary = await store.testAllDelays();
+                      if (context.mounted) showSnack(context, summary);
+                    },
               icon: const Icon(Icons.speed, size: 17),
-              label: const Text('测速'),
+              label: Text(store.testingAll ? '测速中…' : '测速'),
             ),
           ],
         ),
@@ -294,7 +348,15 @@ class _NodesPageState extends State<NodesPage> {
     final node = profile.nodeByName(member);
     final selected = group.selected == member;
     return InkWell(
-      onTap: () => store.selectNode(group, member),
+      onTap: () async {
+        final err = await store.selectNode(group, member);
+        if (!context.mounted) return;
+        if (err != null) {
+          await showErrorDialog(context, '切换节点失败', err);
+        } else {
+          showSnack(context, '${group.name} → $member');
+        }
+      },
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         child: Row(
@@ -321,13 +383,31 @@ class _NodesPageState extends State<NodesPage> {
               ),
             ),
             if (node != null)
-              GestureDetector(
-                onTap: () => store.testDelay(node),
-                child: Text(
-                  node.delayMs == null
-                      ? '— ms'
-                      : (node.delayMs! < 0 ? '超时' : '${node.delayMs} ms'),
-                  style: monoStyle.copyWith(fontSize: 12, color: _delayColor(node.delayMs)),
+              InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: () async {
+                  final err = await store.testDelay(node);
+                  if (!context.mounted) return;
+                  if (err != null) {
+                    await showErrorDialog(context, '测速失败', err);
+                  }
+                },
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  child: Text(
+                    store.testingNodes.contains(node.name)
+                        ? '测试中…'
+                        : node.delayMs == null
+                            ? '测速'
+                            : node.delayMs == -1
+                                ? '超时'
+                                : node.delayMs! < 0
+                                    ? '失败'
+                                    : '${node.delayMs} ms',
+                    style: monoStyle.copyWith(
+                        fontSize: 12, color: _delayColor(node.delayMs)),
+                  ),
                 ),
               ),
           ],
@@ -509,16 +589,43 @@ class _ProfilesPageState extends State<ProfilesPage> {
                   IconButton(
                     tooltip: '设为当前',
                     icon: const Icon(Icons.play_arrow_outlined, size: 19),
-                    onPressed: () {
-                      store.activeProfileIndex = i;
-                      store.persist();
-                      setState(() {});
+                    onPressed: () async {
+                      await store.setActiveProfile(i);
+                      if (context.mounted) {
+                        showSnack(context,
+                            '当前配置：${store.profiles[i].name}');
+                      }
                     },
                   ),
                   IconButton(
                     tooltip: '删除',
                     icon: const Icon(Icons.delete_outline, size: 19, color: Palette.danger),
-                    onPressed: () => store.removeProfile(store.profiles[i]),
+                    onPressed: () async {
+                      final profile = store.profiles[i];
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          backgroundColor: Palette.panelRaised,
+                          title: const Text('删除配置'),
+                          content: Text(
+                              '确定删除「${profile.name}」吗？${store.connected && identical(profile, store.activeProfile) ? '当前正在使用它，会先断开连接。' : ''}'),
+                          actions: [
+                            TextButton(
+                                onPressed: () => Navigator.pop(ctx, false),
+                                child: const Text('取消')),
+                            FilledButton(
+                                onPressed: () => Navigator.pop(ctx, true),
+                                child: const Text('删除')),
+                          ],
+                        ),
+                      );
+                      if (ok == true) {
+                        await store.removeProfile(profile);
+                        if (context.mounted) {
+                          showSnack(context, '已删除「${profile.name}」');
+                        }
+                      }
+                    },
                   ),
                 ],
               ),
@@ -541,19 +648,36 @@ class ActivityPage extends StatelessWidget {
       length: 2,
       child: Column(
         children: [
-          const TabBar(
-            indicatorColor: Palette.accent,
-            labelColor: Palette.accent,
-            unselectedLabelColor: Palette.muted,
-            tabs: [Tab(text: '连接'), Tab(text: '日志')],
+          Row(
+            children: [
+              const Expanded(
+                child: TabBar(
+                  indicatorColor: Palette.accent,
+                  labelColor: Palette.accent,
+                  unselectedLabelColor: Palette.muted,
+                  tabs: [Tab(text: '连接'), Tab(text: '日志')],
+                ),
+              ),
+              IconButton(
+                tooltip: '清空日志',
+                icon: const Icon(Icons.delete_sweep_outlined, size: 19),
+                onPressed: () {
+                  store.clearLogs();
+                  showSnack(context, '日志已清空');
+                },
+              ),
+            ],
           ),
           Expanded(
             child: TabBarView(
               children: [
                 store.connections.isEmpty
-                    ? const Center(
-                        child: Text('暂无连接（连接后显示）',
-                            style: TextStyle(color: Palette.muted)))
+                    ? Center(
+                        child: Text(
+                            store.connected
+                                ? '暂无连接（有流量经过时会显示）'
+                                : '暂无连接（连接后显示）',
+                            style: const TextStyle(color: Palette.muted)))
                     : ListView.builder(
                         padding: const EdgeInsets.all(16),
                         itemCount: store.connections.length,
@@ -648,13 +772,48 @@ class SettingsPage extends StatelessWidget {
               _kv('内核状态', store.bridge.coreLabel),
               _kv('libconcord.so', store.coreLibPresent ? '已集成' : '未集成（演示模式）'),
               _kv('数据目录', store.storageDirPath),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        await store.refreshCoreStatus();
+                        if (context.mounted) {
+                          showSnack(context, '内核状态已刷新，见日志页');
+                        }
+                      },
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('刷新内核状态'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final text = store.logs
+                            .take(100)
+                            .map((l) =>
+                                '${fmtTime(l.time)} ${l.level.toUpperCase()} ${l.message}')
+                            .join('\n');
+                        await Clipboard.setData(ClipboardData(text: text));
+                        if (context.mounted) {
+                          showSnack(context, '最近日志已复制');
+                        }
+                      },
+                      icon: const Icon(Icons.copy_outlined, size: 16),
+                      label: const Text('复制最近日志'),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
         const SectionLabel('About 关于'),
         const Panel(
           child: Text(
-            'proxy-app 0.1.0（工作名，包名 com.example.proxyapp 为占位，可改）\n\n'
+            'proxy-app 0.1.1（工作名，包名 com.example.proxyapp 为占位，可改）\n\n'
             'UI 与外壳代码为原创实现。代理内核计划使用 Concord（GPL-3.0）：'
             '若分发包含 libconcord.so 的安装包，必须随包提供对应源码与 GPL-3.0 许可证文本。'
             '本应用不收集订阅链接，订阅仅保存在本机。',

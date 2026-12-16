@@ -214,7 +214,7 @@ build_apk() {
   # Warnings/infos must not block shipping an APK; real errors still fail.
   flutter analyze --no-fatal-infos --no-fatal-warnings
   stage flutter-test
-  flutter test test/yaml_parse_test.dart
+  flutter test test/yaml_parse_test.dart test/subscription_test.dart test/core_bridge_test.dart
   stage flutter-build-apk
   flutter build apk --debug --target-platform android-arm64
 }
