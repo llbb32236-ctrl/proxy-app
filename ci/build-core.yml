@@ -1,0 +1,117 @@
+# Build libconcord.so (arm64-v8a) from concord source on a GitHub-hosted
+# runner, following the recipe in concord's own CI
+# (.github/actions/android-ndk + .github/workflows/ci.yaml, android job).
+#
+# Why CI instead of the local VM: the release build is fat-LTO over ~600
+# crates (BoringSSL/aws-lc/QuickJS C/C++ included) with a 38 MB size budget;
+# concord's CI allows 90 minutes for the Android job. The local VM has
+# ~8 GB RAM with little available, which is not a reliable place for it.
+#
+# NOTE: the normal path is build.yml, which builds the core AND the APK in
+# one run. This workflow is kept for manually producing just the .so
+# (e.g. to inspect or reuse it elsewhere); it does not build the app.
+# Download the libconcord-arm64 artifact and place libconcord.so into
+# android/app/src/main/jniLibs/arm64-v8a/ before a local Flutter build.
+# GPL-3.0: distributing the .so requires providing corresponding source;
+# keep the concord commit SHA below with every shipped build.
+name: build-libconcord-arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      concord_ref:
+        description: "concord git ref (branch/tag/SHA)"
+        default: "0b9ec3d6200428f03647bda4de7a534878021aa7"
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout concord
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/concord
+          ref: ${{ inputs.concord_ref }}
+          path: concord
+
+      - name: Record concord commit
+        working-directory: concord
+        run: git rev-parse HEAD | tee ../concord-commit.txt
+
+      - name: Set up Go (tsnet, version from concord go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: concord/crates/tsnet/go/go.mod
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+
+      - name: Install Rust toolchain (pinned by concord rust-toolchain.toml)
+        working-directory: concord
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android
+
+      - name: Install Android NDK 28.2.13676358
+        run: |
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" > /dev/null
+          echo "ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Point cargo at the NDK
+        env:
+          API: 24
+          TARGET: aarch64-linux-android
+          CLANG: aarch64-linux-android
+          ABI: arm64-v8a
+        run: |
+          ndk=$ANDROID_NDK_ROOT
+          host=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/)
+          clang=${host}bin/$CLANG$API-clang
+          under=${TARGET//-/_}
+          upper=${under^^}
+          toolchain=$RUNNER_TEMP/android.toolchain.cmake
+          printf 'set(ANDROID_ABI "%s")\nset(ANDROID_PLATFORM "android-%s")\ninclude("%s")\n' \
+            "$ABI" "$API" "$ndk/build/cmake/android.toolchain.cmake" > "$toolchain"
+          {
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "CC_$under=$clang"
+            echo "CXX_$under=$clang++"
+            echo "AR_$under=${host}bin/llvm-ar"
+            echo "CARGO_TARGET_${upper}_LINKER=$clang"
+            echo "CMAKE_TOOLCHAIN_FILE_$under=$toolchain"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$under=--sysroot=${host}sysroot --target=$CLANG$API"
+            echo "BORING_BSSL_RUST_CPPLIB=c++_static"
+          } >> "$GITHUB_ENV"
+
+      # Mirrors concord .github/actions/ca-bundle (pinned bundle + hash).
+      - name: Install CA certificates (pinned bundle)
+        env:
+          CA_BUNDLE: cacert-2026-09-25.pem
+          CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+        run: |
+          bundle=$RUNNER_TEMP/$CA_BUNDLE
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+          cp "$bundle" concord/assets/ca-certificates.crt
+
+      - name: Build release libconcord.so
+        working-directory: concord
+        env:
+          CONCORD_TSNET_REQUIRED: 1
+          CFLAGS: -DNDEBUG
+          CXXFLAGS: -DNDEBUG
+        run: cargo build --release --locked --target aarch64-linux-android -p concord-android
+
+      - name: Collect artifact
+        run: |
+          mkdir -p out
+          cp concord/target/aarch64-linux-android/release/libconcord.so out/
+          cp concord/LICENSE out/CONCORD-LICENSE-GPL-3.0.txt
+          cp concord-commit.txt out/
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libconcord-arm64
+          path: out/
