@@ -48,6 +48,10 @@ android {
             cmake {
                 path = file("src/main/cpp/CMakeLists.txt")
                 version = "3.22.1"
+                // CMake builds ignore defaultConfig.ndk.abiFilters and
+                // would otherwise try armeabi-v7a/x86_64 too, where no
+                // libconcord.so exists (core is arm64-only for now).
+                abiFilters += "arm64-v8a"
             }
         }
     }
