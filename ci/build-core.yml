@@ -43,7 +43,8 @@ jobs:
       - name: Set up Go (tsnet, version from concord go.mod)
         uses: actions/setup-go@v5
         with:
-          go-version-file: concord/crates/tsnet/go/go.mod
+          # Exact tsnet toolchain version; see ci/build.yml for why.
+          go-version: "1.27.3"
           cache-dependency-path: concord/crates/tsnet/go/go.sum
 
       - name: Install Rust toolchain (pinned by concord rust-toolchain.toml)

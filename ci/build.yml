@@ -58,10 +58,15 @@ jobs:
         working-directory: concord-src
         run: git rev-parse HEAD | tee ../concord-commit.txt
 
-      - name: Set up Go (tsnet, version from concord go.mod)
+      # concord's tsnet build script requires GOVERSION to equal the
+      # toolchain line in crates/tsnet/go/go.mod exactly (go1.27.3 at the
+      # pinned commit) and CONCORD_TSNET_REQUIRED=1 turns a mismatch into
+      # a hard failure. setup-go@v5 reading go-version-file picks the
+      # `go 1.24` directive instead, so pin the toolchain version here.
+      - name: Set up Go (tsnet toolchain, exact version)
         uses: actions/setup-go@v5
         with:
-          go-version-file: concord-src/crates/tsnet/go/go.mod
+          go-version: "1.27.3"
           cache-dependency-path: concord-src/crates/tsnet/go/go.sum
 
       - name: Setup Rust cache
@@ -100,9 +105,19 @@ jobs:
         working-directory: concord-src
         env:
           CONCORD_TSNET_REQUIRED: 1
+          GOTOOLCHAIN: local
           CFLAGS: -DNDEBUG
           CXXFLAGS: -DNDEBUG
-        run: cargo build --release --locked --target aarch64-linux-android -p concord-android
+        run: |
+          go version
+          rustc --version
+          set -o pipefail
+          cargo build --release --locked --target aarch64-linux-android -p concord-android 2>&1 | tee "$RUNNER_TEMP/core-build.log" || {
+            echo "::error::core build failed; last error lines:"
+            grep -E "^(error|warning: .*not built|the Tailscale|.*panicked)" "$RUNNER_TEMP/core-build.log" | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
+            tail -30 "$RUNNER_TEMP/core-build.log"
+            exit 1
+          }
 
       - name: Place core into the app and verify it
         run: |
