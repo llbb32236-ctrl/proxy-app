@@ -1,0 +1,40 @@
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+build/
+doc/api/
+*.iml
+
+# Build outputs (APK etc. are produced by GitHub Actions artifacts)
+dist/
+out/
+*.apk
+*.aab
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+.cxx/
+
+# Concord core: built by CI, never commit the binary
+android/app/src/main/jniLibs/**/*.so
+concord-src/
+concord-commit.txt
+
+# Signing material — never commit
+*.keystore
+*.jks
+key.properties
+android/key.properties
+
+# Local toolchains / misc
+tools/flutter/
+tools/android-sdk/
+tools/jdk/
+.idea/
+.vscode/
+*.log
+.DS_Store
