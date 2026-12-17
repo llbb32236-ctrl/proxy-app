@@ -107,11 +107,12 @@ class ProxyVpnService : VpnService() {
      */
     private fun handTunToCore(): Boolean {
         if (!ConcordNative.load(this)) {
-            Log.e(TAG, "libconcord.so / shim not available")
+            Log.e(TAG, "libconcord.so / shim not available: ${ConcordNative.loadError}")
             return false
         }
-        if (ConcordNative.startCore() != 0) {
-            Log.e(TAG, "concord_start failed")
+        val startRc = ConcordNative.startCore()
+        if (startRc != 0) {
+            Log.e(TAG, "concord_start failed rc=$startRc")
             return false
         }
         if (ConcordNative.registerPlatformHost(this) != 0) {

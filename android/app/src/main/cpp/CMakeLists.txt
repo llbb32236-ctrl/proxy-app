@@ -9,19 +9,30 @@ project(concord_jni C)
 #
 # The core is arm64-only, but AGP still runs CMake for other ABIs
 # (armeabi-v7a) despite defaultConfig.ndk.abiFilters. Build an empty
-# placeholder shim there instead of failing on the missing imported
-# libconcord.so; packaging abiFilters keep only arm64-v8a in the APK.
+# placeholder shim there instead of failing on the missing libconcord.so;
+# packaging excludes in build.gradle.kts keep non-arm64 libs out of the APK.
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_library(concord SHARED IMPORTED)
-    set_target_properties(concord PROPERTIES
-        IMPORTED_LOCATION
-        ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libconcord.so)
-
     add_library(concord_jni SHARED concord_jni.c)
-    target_link_libraries(concord_jni concord log)
+    # Link libconcord.so BY NAME (-lconcord), never by full path.
+    #
+    # libconcord.so has no DT_SONAME. Linking an IMPORTED target (or any
+    # full path) makes the linker record that exact path as the shim's
+    # DT_NEEDED -- in CI that was the runner's absolute path
+    # (/home/runner/work/.../libconcord.so), which does not exist on a
+    # phone, so dlopen("libconcord_jni.so") failed on every device
+    # (v0.1.1 root cause). With -L + -lconcord the DT_NEEDED entry is the
+    # bare "libconcord.so", resolved from the APK's native lib dir.
+    # ci/build.sh collect asserts no DT_NEEDED entry contains '/'.
+    target_link_directories(concord_jni PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI})
+    target_link_libraries(concord_jni PRIVATE -lconcord log)
 else()
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/concord_jni_stub.c
          "/* placeholder for ABIs without a Concord core */\n")
     add_library(concord_jni SHARED
         ${CMAKE_CURRENT_BINARY_DIR}/concord_jni_stub.c)
 endif()
+
+# 16 KB page-size devices: keep every LOAD segment aligned to >= 0x4000
+# (ci/build.sh collect asserts this for both bundled .so files).
+target_link_options(concord_jni PRIVATE -Wl,-z,max-page-size=16384)

@@ -28,6 +28,14 @@ class AppStore extends ChangeNotifier {
 
   CoreBridge bridge;
   bool coreLibPresent = false;
+
+  /// JNI shim (libconcord_jni.so) loaded in the native layer; shown in
+  /// settings / core-status log so a shim load failure is distinguishable
+  /// from a missing core.
+  bool coreShimLoaded = false;
+
+  /// Original native load-failure message, when any.
+  String? coreLoadError;
   String storageDirPath = '';
 
   bool connected = false;
@@ -72,8 +80,11 @@ class AppStore extends ChangeNotifier {
     storageDirPath = await NativeBridge.storageDir();
     final status = await NativeBridge.coreStatus();
     coreLibPresent = status['libPresent'] == true;
+    coreShimLoaded = status['shimLoaded'] == true;
+    coreLoadError = status['loadError'] as String?;
     if (coreLibPresent && bridge is MockCoreBridge) {
-      bridge = ConcordCoreBridge('$storageDirPath/core-home');
+      bridge = ConcordCoreBridge('$storageDirPath/core-home',
+          sdkInt: (status['sdkInt'] as num?)?.toInt());
     }
     await _loadPersisted();
     if (bridge.isRealCore) {
@@ -260,11 +271,23 @@ proxy-groups:
     }
     if (!bridge.sessionReady) {
       log('info', '正在启动内核…');
-      if (!await NativeBridge.startCore()) {
-        throw StateError('Concord 内核启动失败（libconcord.so/shim 不可用）');
+      final result = await NativeBridge.startCore();
+      coreLibPresent = result.libPresent;
+      coreShimLoaded = result.shimLoaded;
+      coreLoadError = result.loadError;
+      if (bridge is ConcordCoreBridge) {
+        (bridge as ConcordCoreBridge).sdkInt = result.sdkInt;
+      }
+      if (!result.ok) {
+        // Concrete reason (dlopen message / concord_start rc) in both
+        // the log page and the error the caller surfaces.
+        final reason = result.describeFailure();
+        log('error', reason);
+        notifyListeners();
+        throw StateError(reason);
       }
       await bridge.start();
-      log('info', '内核会话已打开');
+      log('info', '内核会话已打开（shim 已加载，concord_start 返回 ${result.startRc ?? 0}）');
     }
     final p = activeProfile;
     if (applyConfig && p != null && !connected) {
@@ -278,8 +301,15 @@ proxy-groups:
   Future<void> refreshCoreStatus() async {
     final status = await NativeBridge.coreStatus();
     coreLibPresent = status['libPresent'] == true;
-    log('info',
-        '内核状态：${bridge.coreLabel}；libconcord.so ${coreLibPresent ? '已集成' : '未集成'}；会话${bridge.sessionReady ? '已打开' : '未打开'}；VPN ${status['vpnRunning'] == true ? '运行中' : '未运行'}');
+    coreShimLoaded = status['shimLoaded'] == true;
+    coreLoadError = status['loadError'] as String?;
+    log(coreLoadError != null && coreLibPresent ? 'error' : 'info',
+        '内核状态：${bridge.coreLabel}；libconcord.so ${coreLibPresent ? '已集成' : '未集成'}；'
+        'shim ${coreShimLoaded ? '已加载' : '未加载'}；'
+        '会话${bridge.sessionReady ? '已打开' : '未打开'}；'
+        'VPN ${status['vpnRunning'] == true ? '运行中' : '未运行'}'
+        '${status['sdkInt'] != null ? '；sdkInt=${status['sdkInt']}' : ''}'
+        '${coreLoadError != null ? '；加载错误：$coreLoadError' : ''}');
     notifyListeners();
   }
 

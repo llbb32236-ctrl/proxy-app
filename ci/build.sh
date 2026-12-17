@@ -219,6 +219,108 @@ build_apk() {
   flutter build apk --debug --target-platform android-arm64
 }
 
+# Hard native-lib assertions on the collected APK. v0.1.1 shipped a shim
+# whose DT_NEEDED was the CI runner's absolute path to libconcord.so
+# (no SONAME + CMake IMPORTED full-path link), so dlopen failed on every
+# device while CI stayed green -- the old collect only checked the .so
+# files were present. These checks fail the build instead:
+#   * no DT_NEEDED entry in either arm64 .so contains '/' (bare names)
+#   * shim DT_NEEDED includes bare libconcord.so
+#   * shim exports the 3 Java_* JNI symbols, core the 7 concord_* symbols
+#   * every LOAD segment align >= 0x4000 (16 KB page devices)
+#   * no non-arm64 lib/ entries (armeabi-v7a/x86/x86_64 stub dirs)
+verify_apk_native() {
+  stage collect-native-verify
+  local apk="$1" listing="$2"
+  local fail=0
+  if grep -qE "lib/(armeabi-v7a|x86|x86_64)/" "$listing"; then
+    echo "::error::APK contains non-arm64 native libs (stub ABIs must be excluded by packaging jniLibs excludes):"
+    grep -E "lib/(armeabi-v7a|x86|x86_64)/" "$listing" || true
+    fail=1
+  fi
+  local dir
+  dir=$(mktemp -d)
+  unzip -o -q "$apk" "lib/arm64-v8a/libconcord.so" \
+    "lib/arm64-v8a/libconcord_jni.so" -d "$dir"
+  local shim="$dir/lib/arm64-v8a/libconcord_jni.so"
+  local core="$dir/lib/arm64-v8a/libconcord.so"
+  # readelf/nm: system binutils on the runner, else the NDK's llvm tools.
+  local readelf_bin="" nm_bin="" root
+  if command -v readelf > /dev/null 2>&1; then readelf_bin=readelf; fi
+  if command -v nm > /dev/null 2>&1; then nm_bin=nm; fi
+  for root in "${ANDROID_NDK_ROOT:-}" "${ANDROID_SDK_ROOT:-}/ndk" \
+              "${ANDROID_HOME:-}/ndk"; do
+    [ -n "$root" ] && [ -d "$root" ] || continue
+    if [ -z "$readelf_bin" ]; then
+      readelf_bin=$(find "$root" -name llvm-readelf -type f 2>/dev/null | head -1)
+    fi
+    if [ -z "$nm_bin" ]; then
+      nm_bin=$(find "$root" -name llvm-nm -type f 2>/dev/null | head -1)
+    fi
+  done
+  if [ -z "$readelf_bin" ] || [ -z "$nm_bin" ]; then
+    echo "::error::readelf/nm not found (system or NDK); cannot verify APK native libs"
+    rm -rf "$dir"
+    exit 1
+  fi
+  local so needed n aligns a shim_needed=""
+  for so in "$shim" "$core"; do
+    needed=$("$readelf_bin" -d "$so" |
+      sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+    echo "DT_NEEDED $(basename "$so"): $(echo "$needed" | tr '\n' ' ')"
+    if [ "$so" = "$shim" ]; then shim_needed="$needed"; fi
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      case "$n" in
+        */*)
+          echo "::error::DT_NEEDED of $(basename "$so") contains a path: $n (must be a bare library name; link with -L/-l, not an imported full path)"
+          fail=1
+          ;;
+      esac
+    done <<< "$needed"
+    aligns=$("$readelf_bin" -lW "$so" | awk '$1 == "LOAD" {print $NF}')
+    echo "LOAD aligns $(basename "$so"): $(echo "$aligns" | tr '\n' ' ')"
+    if [ -z "$aligns" ]; then
+      echo "::error::no LOAD segments found in $(basename "$so")"
+      fail=1
+    fi
+    for a in $aligns; do
+      if [ "$((a))" -lt 16384 ]; then
+        echo "::error::LOAD align $a below 0x4000 in $(basename "$so") (16 KB page devices would fail to load it)"
+        fail=1
+      fi
+    done
+  done
+  if ! grep -qx "libconcord.so" <<< "$shim_needed"; then
+    echo "::error::shim DT_NEEDED does not contain bare libconcord.so: $(echo "$shim_needed" | tr '\n' ' ')"
+    fail=1
+  fi
+  local shim_syms core_syms sym
+  shim_syms=$("$nm_bin" -D --defined-only "$shim")
+  for sym in Java_com_example_proxyapp_ConcordNative_startCore \
+             Java_com_example_proxyapp_ConcordNative_registerPlatformHost \
+             Java_com_example_proxyapp_ConcordNative_adoptTunFd; do
+    if ! grep -qE " [TW] ${sym}(@@[^ ]*)?$" <<< "$shim_syms"; then
+      echo "::error::missing JNI symbol in libconcord_jni.so: $sym"
+      fail=1
+    fi
+  done
+  core_syms=$("$nm_bin" -D --defined-only "$core")
+  for sym in concord_start concord_set_platform_host concord_adopt_fd \
+             concord_init_dart_api concord_open concord_send concord_close; do
+    if ! grep -qE " [TW] ${sym}(@@[^ ]*)?$" <<< "$core_syms"; then
+      echo "::error::missing symbol in libconcord.so: $sym"
+      fail=1
+    fi
+  done
+  rm -rf "$dir"
+  if [ "$fail" -ne 0 ]; then
+    echo "::error::APK native-lib verification FAILED (see annotations above); not shipping this APK"
+    exit 1
+  fi
+  echo "::notice::native verify OK: shim DT_NEEDED=[$(echo "$shim_needed" | tr '\n' ' ')] bare names only, JNI symbols 3/3, concord symbols 7/7, LOAD align >= 0x4000, arm64-only"
+}
+
 collect_apk() {
   stage collect-apk
   mkdir -p out
@@ -243,6 +345,7 @@ collect_apk() {
       exit 1
     fi
   done
+  verify_apk_native "out/proxy-app-${version}-arm64-debug.apk" "$listing"
   echo "::notice::APK collected: out/proxy-app-${version}-arm64-debug.apk"
 }
 

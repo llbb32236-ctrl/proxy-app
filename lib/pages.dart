@@ -771,6 +771,9 @@ class SettingsPage extends StatelessWidget {
             children: [
               _kv('内核状态', store.bridge.coreLabel),
               _kv('libconcord.so', store.coreLibPresent ? '已集成' : '未集成（演示模式）'),
+              _kv('JNI shim', store.coreShimLoaded ? '已加载' : '未加载'),
+              if (store.coreLoadError != null)
+                _kv('加载错误', store.coreLoadError!),
               _kv('数据目录', store.storageDirPath),
               const SizedBox(height: 8),
               Row(
@@ -813,7 +816,7 @@ class SettingsPage extends StatelessWidget {
         const SectionLabel('About 关于'),
         const Panel(
           child: Text(
-            'proxy-app 0.1.1（工作名，包名 com.example.proxyapp 为占位，可改）\n\n'
+            'proxy-app 0.1.2（工作名，包名 com.example.proxyapp 为占位，可改）\n\n'
             'UI 与外壳代码为原创实现。代理内核计划使用 Concord（GPL-3.0）：'
             '若分发包含 libconcord.so 的安装包，必须随包提供对应源码与 GPL-3.0 许可证文本。'
             '本应用不收集订阅链接，订阅仅保存在本机。',

@@ -47,6 +47,56 @@ void main() {
       expect(c.chain, '节点A → 组');
     });
 
+    test('core.init params carry sdkInt (CoreInitParams schema)', () {
+      expect(coreInitParams('/data/core-home', 35),
+          {'home': '/data/core-home', 'sdkInt': 35});
+      // Absent/unknown SDK level: omit rather than send 0/null.
+      expect(coreInitParams('/data/core-home', null),
+          {'home': '/data/core-home'});
+      expect(coreInitParams('/data/core-home', 0), {'home': '/data/core-home'});
+    });
+
+    test('startCore structured result surfaces concrete failure', () {
+      final shimFail = CoreStartResult.fromChannel({
+        'ok': false,
+        'libPresent': true,
+        'shimLoaded': false,
+        'loadError':
+            'dlopen failed: library "/home/runner/work/x/libconcord.so" not found',
+        'startRc': null,
+        'sdkInt': 35,
+      });
+      expect(shimFail.ok, isFalse);
+      expect(shimFail.shimLoaded, isFalse);
+      expect(shimFail.sdkInt, 35);
+      expect(shimFail.describeFailure(), contains('shim'));
+      expect(shimFail.describeFailure(), contains('/home/runner/work'));
+
+      final rcFail = CoreStartResult.fromChannel({
+        'ok': false,
+        'libPresent': true,
+        'shimLoaded': true,
+        'loadError': 'concord_start 返回 -3',
+        'startRc': -3,
+      });
+      expect(rcFail.describeFailure(), contains('concord_start 返回 -3'));
+
+      final ok = CoreStartResult.fromChannel({
+        'ok': true,
+        'libPresent': true,
+        'shimLoaded': true,
+        'loadError': null,
+        'startRc': 0,
+        'sdkInt': 34,
+      });
+      expect(ok.ok, isTrue);
+      expect(ok.loadError, isNull);
+
+      // Pre-0.1.2 bare-bool reply still parses.
+      expect(CoreStartResult.fromChannel(false).ok, isFalse);
+      expect(CoreStartResult.fromChannel(null).libPresent, isFalse);
+    });
+
     test('rpc request envelope + error description', () {
       final r = rpcRequest(7, 'config.patch', {'mode': 'global'});
       expect(r['jsonrpc'], '2.0');

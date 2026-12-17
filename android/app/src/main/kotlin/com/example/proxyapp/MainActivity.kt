@@ -42,10 +42,17 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun coreStatus(): Map<String, Any> {
+    private fun coreStatus(): Map<String, Any?> {
         return mapOf(
             "libPresent" to ConcordNative.coreBundled(this),
             "shimLoaded" to ConcordNative.available,
+            // Original dlopen/JNI failure message, so the log page shows
+            // the concrete reason instead of a generic failure.
+            "loadError" to ConcordNative.loadError,
+            "startRc" to ConcordNative.lastStartRc,
+            // Passed through to core.init as sdkInt (concord schema
+            // CoreInitParams); Android-only field, 0/absent elsewhere.
+            "sdkInt" to Build.VERSION.SDK_INT,
             "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: ""),
             "tunFd" to VpnState.tunFd,
             "tunHandle" to VpnState.tunHandle,
@@ -56,11 +63,12 @@ class MainActivity : FlutterActivity() {
     /**
      * Loads the JNI shim and starts the Concord core (once per process) so
      * the Dart side can open its RPC session before the VPN is established.
-     * Returns false in demo builds without libconcord.so.
+     * Returns a structured result (ok / libPresent / shimLoaded /
+     * loadError / startRc / sdkInt); demo builds report libPresent=false.
      */
-    private fun startCore(): Boolean {
-        if (!ConcordNative.load(this)) return false
-        return ConcordNative.startCore() == 0
+    private fun startCore(): Map<String, Any?> {
+        return ConcordNative.startCoreChecked(this) +
+            mapOf("sdkInt" to Build.VERSION.SDK_INT)
     }
 
     private fun startVpnFlow(result: MethodChannel.Result) {

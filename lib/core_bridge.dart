@@ -144,6 +144,73 @@ ConnItem? connectionFromJson(Object? json) {
   );
 }
 
+/// `core.init` params per concord `schema/api.json` CoreInitParams:
+/// `home` (required) + `sdkInt` (optional, Android SDK level; the core
+/// defaults it to 0 when absent, which disables SDK-gated behaviour, so
+/// Android must pass the real level from Build.VERSION.SDK_INT).
+Map<String, dynamic> coreInitParams(String home, int? sdkInt) => {
+      'home': home,
+      if (sdkInt != null && sdkInt > 0) 'sdkInt': sdkInt,
+    };
+
+/// Structured result of the platform-channel `startCore` call
+/// (ConcordNative.startCoreChecked). Carries the concrete failure reason
+/// -- original dlopen message / concord_start rc -- instead of a bare
+/// bool, so the UI and log page can show why the core did not start.
+class CoreStartResult {
+  const CoreStartResult({
+    required this.ok,
+    required this.libPresent,
+    required this.shimLoaded,
+    this.loadError,
+    this.startRc,
+    this.sdkInt,
+  });
+
+  final bool ok;
+  final bool libPresent;
+  final bool shimLoaded;
+  final String? loadError;
+  final int? startRc;
+  final int? sdkInt;
+
+  factory CoreStartResult.fromChannel(Object? raw) {
+    // Tolerate the pre-0.1.2 bare-bool reply.
+    if (raw is bool) {
+      return CoreStartResult(ok: raw, libPresent: raw, shimLoaded: raw);
+    }
+    final m = (raw as Map?)?.cast<String, dynamic>() ?? const {};
+    return CoreStartResult(
+      ok: m['ok'] == true,
+      libPresent: m['libPresent'] == true,
+      shimLoaded: m['shimLoaded'] == true,
+      loadError: (m['loadError'] as String?)?.trim().isEmpty ?? true
+          ? null
+          : (m['loadError'] as String).trim(),
+      startRc: (m['startRc'] as num?)?.toInt(),
+      sdkInt: (m['sdkInt'] as num?)?.toInt(),
+    );
+  }
+
+  /// User-readable failure reason with the concrete cause included.
+  String describeFailure() {
+    if (!libPresent) {
+      return 'Concord 内核启动失败：libconcord.so 未集成或无法加载'
+          '${loadError != null ? '（$loadError）' : ''}';
+    }
+    if (!shimLoaded) {
+      return 'Concord 内核启动失败：JNI shim（libconcord_jni.so）加载失败'
+          '${loadError != null ? '：$loadError' : ''}';
+    }
+    if (startRc != null && startRc != 0) {
+      return 'Concord 内核启动失败：concord_start 返回 $startRc'
+          '${loadError != null ? '（$loadError）' : ''}';
+    }
+    return 'Concord 内核启动失败'
+        '${loadError != null ? '：$loadError' : '（原因未知）'}';
+  }
+}
+
 String describeRpcError(Object? error) {
   if (error is Map) {
     final m = error.cast<String, dynamic>();
@@ -243,9 +310,14 @@ typedef _SendC = Int32 Function(Uint64, Pointer<Uint8>, IntPtr);
 typedef _CloseC = Void Function(Uint64);
 
 class ConcordCoreBridge implements CoreBridge {
-  ConcordCoreBridge(this._homeDir);
+  ConcordCoreBridge(this._homeDir, {this.sdkInt});
 
   final String _homeDir;
+
+  /// Android SDK level for `core.init` (CoreInitParams.sdkInt), from
+  /// Build.VERSION.SDK_INT via the platform channel. Mutable so a later
+  /// coreStatus/startCore reply can fill it in before the session opens.
+  int? sdkInt;
   final _traffic = StreamController<TrafficSample>.broadcast();
   final _connections = StreamController<List<ConnItem>>.broadcast();
   final _coreLogs = StreamController<LogItem>.broadcast();
@@ -365,9 +437,9 @@ class ConcordCoreBridge implements CoreBridge {
     try {
       await _rpc('core.hello', {
         'protocol': {'min': 1, 'max': 1},
-        'client': {'name': 'proxy-app', 'version': '0.1.1'},
+        'client': {'name': 'proxy-app', 'version': '0.1.2'},
       });
-      await _rpc('core.init', {'home': _homeDir});
+      await _rpc('core.init', coreInitParams(_homeDir, sdkInt));
     } catch (e) {
       await _closeSession();
       rethrow;
@@ -592,9 +664,12 @@ class NativeBridge {
   }
 
   /// Loads the JNI shim and starts the Concord core (once per process) so
-  /// the RPC session can open. False in demo builds without libconcord.so.
-  static Future<bool> startCore() async =>
-      await _channel.invokeMethod<bool>('startCore') ?? false;
+  /// the RPC session can open. Structured result: on failure it carries
+  /// shimLoaded / the original loadError / concord_start rc so callers
+  /// can show the concrete reason. Demo builds report libPresent=false.
+  static Future<CoreStartResult> startCore() async =>
+      CoreStartResult.fromChannel(
+          await _channel.invokeMethod<Object?>('startCore'));
 
   /// Returns true when the VPN service is running after this call.
   /// [mock] establishes the TUN without a default route so demo mode can

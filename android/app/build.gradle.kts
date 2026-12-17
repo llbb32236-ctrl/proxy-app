@@ -44,6 +44,19 @@ android {
     }
 
     if (hasConcordCore) {
+        // The core is arm64-only, but AGP/CMake still produce placeholder
+        // shim stubs (and Flutter engine libs) for other ABIs; keep them
+        // out of the APK so it cannot be installed on a device where the
+        // core cannot run. Conditional on the core so demo builds for
+        // other ABIs (e.g. an x86_64 emulator) keep their engine libs.
+        // ci/build.sh collect asserts no non-arm64 lib/ entries remain.
+        packaging {
+            jniLibs {
+                excludes += "lib/armeabi-v7a/**"
+                excludes += "lib/x86/**"
+                excludes += "lib/x86_64/**"
+            }
+        }
         externalNativeBuild {
             cmake {
                 path = file("src/main/cpp/CMakeLists.txt")
